@@ -525,3 +525,101 @@ def batch_order_budget(max_orders_per_batch, exits_pending):
     exit_slots = min(exits_pending, max_orders_per_batch)
     entry_slots = max_orders_per_batch - exit_slots
     return exit_slots, entry_slots
+
+
+# Revision dec15 v3: extra risk helpers, trading logic unchanged.
+def fee_drag_estimate(order_lamports, protocol_bps, creator_bps,
+                      base_fee_lamports, priority_fee_lamports):
+    """Estimate total fee drag for one paper order, in lamports."""
+    percentage_fees = order_lamports * (protocol_bps + creator_bps) // 10000
+    flat_fees = base_fee_lamports + priority_fee_lamports
+    return percentage_fees + flat_fees
+
+
+def break_even_multiple(order_lamports, fee_lamports):
+    """Multiple needed just to cover fees on entry and exit."""
+    if order_lamports <= 0:
+        return 1.0
+    return 1.0 + (2.0 * fee_lamports) / order_lamports
+
+
+def slippage_guard(order_bps_of_reserve, cap_bps):
+    """True when an order stays inside the reserve-impact cap."""
+    if cap_bps <= 0:
+        return order_bps_of_reserve <= 0
+    return order_bps_of_reserve <= cap_bps
+
+
+def cooldown_slots(last_trade_slot, current_slot, minimum_gap=3):
+    """Slots still to wait before trading the same mint again."""
+    elapsed = current_slot - last_trade_slot
+    if elapsed >= minimum_gap:
+        return 0
+    return minimum_gap - elapsed
+
+
+def diversification_bonus(open_mints, candidate_mint):
+    """Small bonus for spreading paper positions across mints."""
+    if candidate_mint in open_mints:
+        return 0.0
+    if len(open_mints) == 0:
+        return 0.04
+    if len(open_mints) < 4:
+        return 0.03
+    return 0.01
+
+
+def drawdown_guard(equity_peak, equity_now, max_drawdown=0.35):
+    """Halt fresh entries after a deep paper-equity drawdown."""
+    if equity_peak <= 0:
+        return False
+    drawdown = 1.0 - safe_divide(equity_now, equity_peak, 1.0)
+    return drawdown >= max_drawdown
+
+
+def session_phase(slots_elapsed, total_slots):
+    """Name the sprint phase: opening, middle, or closing stretch."""
+    if total_slots <= 0:
+        return "middle"
+    fraction = slots_elapsed / total_slots
+    if fraction < 0.15:
+        return "opening"
+    if fraction > 0.85:
+        return "closing"
+    return "middle"
+
+
+def closing_risk_scale(phase):
+    """Scale position sizes down as the sprint window closes."""
+    if phase == "opening":
+        return 0.8
+    if phase == "closing":
+        return 0.45
+    return 1.0
+
+
+def score_with_context(snapshot, open_mints, phase):
+    """Entry score adjusted for diversification and session phase."""
+    base = combined_entry_score(snapshot)
+    bonus = diversification_bonus(open_mints, snapshot.get("mint", ""))
+    scaled = (base + bonus) * closing_risk_scale(phase)
+    return clamp_ratio(scaled)
+
+
+def summarise_positions(positions):
+    """Aggregate open paper positions for logging and risk checks."""
+    summary = {
+        "count": len(positions),
+        "cost_lamports": 0,
+        "best_multiple": 1.0,
+        "worst_multiple": 1.0,
+    }
+    for position in positions:
+        summary["cost_lamports"] += position.get("cost_lamports", 0)
+        multiple = take_profit_multiple(
+            position.get("entry_price", 0),
+            position.get("current_price", 0),
+        )
+        summary["best_multiple"] = max(summary["best_multiple"], multiple)
+        summary["worst_multiple"] = min(summary["worst_multiple"], multiple)
+    return summary
