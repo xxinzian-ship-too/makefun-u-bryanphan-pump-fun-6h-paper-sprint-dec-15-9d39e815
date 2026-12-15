@@ -349,3 +349,179 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ---------------------------------------------------------------------------
+# Dec15 v2 authored strategy helpers (revised): liquidity/momentum scoring
+# to reason about hello/batch/orders/slot flow in the paper sprint. These
+# helpers are pure functions; they never touch the network or real funds.
+# ---------------------------------------------------------------------------
+
+def clamp_ratio(value, low=0.0, high=1.0):
+    """Clamp a ratio into the inclusive [low, high] band."""
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
+
+
+def safe_divide(numerator, denominator, fallback=0.0):
+    """Divide without raising on a zero or missing denominator."""
+    if not denominator:
+        return fallback
+    return numerator / denominator
+
+
+def reserve_depth_score(real_sol_reserve, virtual_sol_reserve):
+    """Score how much real SOL backs a curve versus its virtual reserve."""
+    ratio = safe_divide(real_sol_reserve, virtual_sol_reserve)
+    return clamp_ratio(ratio * 1.6)
+
+
+def liquidity_growth_score(previous_reserve, current_reserve):
+    """Reward reserves that are growing slot over slot, cap the upside."""
+    if previous_reserve <= 0:
+        return 0.5 if current_reserve > 0 else 0.0
+    growth = (current_reserve - previous_reserve) / previous_reserve
+    return clamp_ratio(0.5 + growth * 2.5)
+
+
+def buy_pressure_score(buy_volume, sell_volume):
+    """Share of recent flow that is buying, smoothed toward neutral."""
+    total = buy_volume + sell_volume
+    if total <= 0:
+        return 0.5
+    return clamp_ratio((buy_volume + 0.25 * total) / (1.5 * total))
+
+
+def momentum_score(price_history):
+    """Short-horizon momentum from the last few observed prices."""
+    if len(price_history) < 2:
+        return 0.5
+    first = price_history[0]
+    last = price_history[-1]
+    if first <= 0:
+        return 0.5
+    change = (last - first) / first
+    return clamp_ratio(0.5 + change * 1.8)
+
+
+def volatility_penalty(price_history):
+    """Penalise wild slot-to-slot swings that eat fees and slippage."""
+    if len(price_history) < 3:
+        return 0.0
+    swings = []
+    for earlier, later in zip(price_history, price_history[1:]):
+        if earlier > 0:
+            swings.append(abs(later - earlier) / earlier)
+    if not swings:
+        return 0.0
+    average_swing = sum(swings) / len(swings)
+    return clamp_ratio(average_swing * 3.0, 0.0, 0.45)
+
+
+def age_score(slots_since_launch):
+    """Prefer tokens past the first chaotic slots but still young."""
+    if slots_since_launch < 2:
+        return 0.25
+    if slots_since_launch < 40:
+        return 0.9
+    if slots_since_launch < 400:
+        return 0.65
+    return 0.35
+
+
+def holder_spread_score(unique_buyers, total_buys):
+    """Many distinct buyers beat one whale painting the tape."""
+    if total_buys <= 0:
+        return 0.0
+    return clamp_ratio(safe_divide(unique_buyers, total_buys) * 1.4)
+
+
+def combined_entry_score(snapshot):
+    """Blend the sub-scores into one entry quality number in [0, 1]."""
+    depth = reserve_depth_score(
+        snapshot.get("real_sol_reserve", 0),
+        snapshot.get("virtual_sol_reserve", 0),
+    )
+    growth = liquidity_growth_score(
+        snapshot.get("previous_reserve", 0),
+        snapshot.get("real_sol_reserve", 0),
+    )
+    pressure = buy_pressure_score(
+        snapshot.get("buy_volume", 0),
+        snapshot.get("sell_volume", 0),
+    )
+    momentum = momentum_score(snapshot.get("price_history", []))
+    age = age_score(snapshot.get("slots_since_launch", 0))
+    spread = holder_spread_score(
+        snapshot.get("unique_buyers", 0),
+        snapshot.get("total_buys", 0),
+    )
+    blended = (
+        depth * 0.24
+        + growth * 0.18
+        + pressure * 0.20
+        + momentum * 0.16
+        + age * 0.10
+        + spread * 0.12
+    )
+    return clamp_ratio(blended - volatility_penalty(
+        snapshot.get("price_history", [])))
+
+
+def position_size_lamports(capital_lamports, score, open_positions,
+                           max_open_positions):
+    """Size an order by conviction while respecting position caps."""
+    if capital_lamports <= 0 or score <= 0:
+        return 0
+    if open_positions >= max_open_positions:
+        return 0
+    slots_left = max(1, max_open_positions - open_positions)
+    base = capital_lamports // (slots_left + 1)
+    conviction = 0.5 + score
+    sized = int(base * conviction)
+    hard_cap = capital_lamports // 4
+    return max(0, min(sized, hard_cap))
+
+
+def take_profit_multiple(entry_price, current_price):
+    """Current multiple over entry, 1.0 when prices are unusable."""
+    if entry_price <= 0 or current_price <= 0:
+        return 1.0
+    return current_price / entry_price
+
+
+def exit_signal(entry_price, current_price, slots_held, peak_multiple):
+    """Decide whether a paper position should be closed this batch."""
+    multiple = take_profit_multiple(entry_price, current_price)
+    if multiple >= 2.4:
+        return "take_profit"
+    if multiple <= 0.55:
+        return "stop_loss"
+    if peak_multiple >= 1.6 and multiple <= peak_multiple * 0.72:
+        return "trailing_stop"
+    if slots_held > 900 and multiple < 1.08:
+        return "stale_exit"
+    return "hold"
+
+
+def rank_candidates(snapshots, minimum_score=0.58):
+    """Return candidate mints sorted by descending entry score."""
+    scored = []
+    for snapshot in snapshots:
+        score = combined_entry_score(snapshot)
+        if score >= minimum_score:
+            scored.append((score, snapshot.get("mint", "")))
+    scored.sort(reverse=True)
+    return [mint for _score, mint in scored if mint]
+
+
+def batch_order_budget(max_orders_per_batch, exits_pending):
+    """Exits always get order slots before fresh entries do."""
+    if max_orders_per_batch <= 0:
+        return 0, 0
+    exit_slots = min(exits_pending, max_orders_per_batch)
+    entry_slots = max_orders_per_batch - exit_slots
+    return exit_slots, entry_slots
